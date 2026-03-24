@@ -119,7 +119,7 @@ struct ChunkProcessor {
         }
 
         guard var mergedTokens = chunkOutputs.first else {
-            return manager.processTranscriptionResult(
+            return await manager.processTranscriptionResult(
                 tokenIds: [],
                 timestamps: [],
                 confidences: [],
@@ -143,7 +143,7 @@ struct ChunkProcessor {
         let allTimestamps = mergedTokens.map { $0.timestamp }
         let allConfidences = mergedTokens.map { $0.confidence }
 
-        return manager.processTranscriptionResult(
+        return await manager.processTranscriptionResult(
             tokenIds: allTokens,
             timestamps: allTimestamps,
             confidences: allConfidences,
