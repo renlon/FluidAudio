@@ -215,19 +215,56 @@ extension AsrModels {
             throw AsrModelsError.loadingFailed("Failed to load encoder model (required for split frontend)")
         }
 
-        // Load decoder and joint as well
-        let decoderAndJoint = try await DownloadUtils.loadModels(
+        // Load decoder first
+        let decoderModels = try await DownloadUtils.loadModels(
             version.repo,
-            modelNames: [Names.decoderFile, Names.jointFile],
+            modelNames: [Names.decoderFile],
             directory: parentDirectory,
             computeUnits: config.computeUnits,
             progressHandler: progressHandler
         )
 
-        guard let decoderModel = decoderAndJoint[Names.decoderFile],
-            let jointModel = decoderAndJoint[Names.jointFile]
-        else {
-            throw AsrModelsError.loadingFailed("Failed to load decoder or joint model")
+        guard let decoderModel = decoderModels[Names.decoderFile] else {
+            throw AsrModelsError.loadingFailed("Failed to load decoder model")
+        }
+
+        // Try loading JointDecisionv3 first (with top-K outputs), fall back to JointDecision if not found
+        let jointV3FileName = "JointDecisionv3.mlmodelc"
+        let repoDir = repoPath(from: directory, version: version)
+        let jointV3Path = repoDir.appendingPathComponent(jointV3FileName)
+
+        var jointModel: MLModel?
+
+        if version == .v3 && FileManager.default.fileExists(atPath: jointV3Path.path) {
+            let jointConfig = MLModelConfiguration()
+            jointConfig.computeUnits = config.computeUnits
+            jointModel = try? MLModel(contentsOf: jointV3Path, configuration: jointConfig)
+            if jointModel != nil {
+                logger.info("Loaded JointDecisionv3 (with top-K outputs)")
+            } else {
+                logger.warning("JointDecisionv3 found but failed to load, falling back to JointDecision")
+            }
+        }
+
+        // Fall back to standard JointDecision if v3 not found or failed to load
+        if jointModel == nil {
+            let jointModels = try await DownloadUtils.loadModels(
+                version.repo,
+                modelNames: [Names.jointFile],
+                directory: parentDirectory,
+                computeUnits: config.computeUnits,
+                progressHandler: progressHandler
+            )
+
+            guard let fallbackJoint = jointModels[Names.jointFile] else {
+                throw AsrModelsError.loadingFailed("Failed to load joint model")
+            }
+            jointModel = fallbackJoint
+            logger.info("Loaded JointDecision (standard, no top-K)")
+        }
+
+        guard let unwrappedJointModel = jointModel else {
+            throw AsrModelsError.loadingFailed("Joint model is nil after loading attempts")
         }
 
         // [Beta] Optionally load CTC head model for custom vocabulary.
@@ -274,7 +311,7 @@ extension AsrModels {
             encoder: encoderModel,
             preprocessor: preprocessorModel,
             decoder: decoderModel,
-            joint: jointModel,
+            joint: unwrappedJointModel,
             ctcHead: ctcHeadModel,
             configuration: config,
             vocabulary: try loadVocabulary(from: directory, version: version),
