@@ -1,69 +1,112 @@
 import Foundation
 
 actor ProgressEmitter {
-    private var continuation: AsyncThrowingStream<Double, Error>.Continuation?
-    private var streamStorage: AsyncThrowingStream<Double, Error>?
-    private var isActive = false
+    typealias Stream = AsyncThrowingStream<Double, Error>
+    typealias TerminationHandler = @Sendable () -> Task<Void, Never>
 
-    init() {}
-
-    func ensureSession() async -> AsyncThrowingStream<Double, Error> {
-        if let stream = streamStorage {
-            return stream
-        }
-        return await startSession()
+    struct Snapshot: Equatable, Sendable {
+        let generation: UInt64
+        let isActive: Bool
     }
 
-    func currentStream() async -> AsyncThrowingStream<Double, Error> {
+    private struct Session {
+        let generation: UInt64
+        let stream: Stream
+        let continuation: Stream.Continuation
+    }
+
+    private var session: Session?
+    private var lastGeneration: UInt64 = 0
+    private let terminationSchedulingGate: (@Sendable () async -> Void)?
+    private let terminationDidRun: (@Sendable () async -> Void)?
+
+    init(
+        terminationSchedulingGate: (@Sendable () async -> Void)? = nil,
+        terminationDidRun: (@Sendable () async -> Void)? = nil
+    ) {
+        self.terminationSchedulingGate = terminationSchedulingGate
+        self.terminationDidRun = terminationDidRun
+    }
+
+    func ensureSession() async -> Stream {
+        if let session {
+            return session.stream
+        }
+        return startSession()
+    }
+
+    func currentStream() async -> Stream {
         await ensureSession()
     }
 
     func report(progress: Double) async {
-        guard isActive else { return }
         let clamped = min(max(progress, 0.0), 1.0)
-        continuation?.yield(clamped)
+        session?.continuation.yield(clamped)
     }
 
     func finishSession() async {
-        guard isActive else {
-            _ = await ensureSession()
-            return
-        }
-
-        continuation?.yield(1.0)
-        continuation?.finish()
+        guard let finished = detachCurrentSession() else { return }
+        finished.continuation.yield(1.0)
+        finished.continuation.finish()
     }
 
     func failSession(_ error: Error) async {
-        continuation?.finish(throwing: error)
+        guard let failed = detachCurrentSession() else { return }
+        failed.continuation.finish(throwing: error)
     }
 
-    private func startSession() async -> AsyncThrowingStream<Double, Error> {
-        if let stream = streamStorage {
-            return stream
+    func cancelSession() async {
+        guard let cancelled = detachCurrentSession() else { return }
+        cancelled.continuation.finish()
+    }
+
+    func snapshot() -> Snapshot {
+        Snapshot(
+            generation: session?.generation ?? lastGeneration,
+            isActive: session != nil
+        )
+    }
+
+    func handleTermination(generation: UInt64) {
+        guard session?.generation == generation else { return }
+        session = nil
+    }
+
+    func makeTerminationHandler(generation: UInt64) -> TerminationHandler {
+        let schedulingGate = terminationSchedulingGate
+        let didRun = terminationDidRun
+        return { [weak self] in
+            Task {
+                await schedulingGate?()
+                await self?.handleTermination(generation: generation)
+                await didRun?()
+            }
+        }
+    }
+
+    private func startSession() -> Stream {
+        if let session {
+            return session.stream
         }
 
-        let (stream, continuation) = AsyncThrowingStream<Double, Error>.makeStream()
-        self.streamStorage = stream
-        self.continuation = continuation
-        self.isActive = true
-
-        continuation.onTermination =
-            { [weak self] (_: AsyncThrowingStream<Double, Error>.Continuation.Termination) in
-                Task { [weak self] in
-                    guard let self else { return }
-                    await self.resetAndPrepareNextSession()
-                }
-            }
-
+        lastGeneration &+= 1
+        let generation = lastGeneration
+        let (stream, continuation) = Stream.makeStream()
+        let terminationHandler = makeTerminationHandler(generation: generation)
+        session = Session(
+            generation: generation,
+            stream: stream,
+            continuation: continuation
+        )
+        continuation.onTermination = { @Sendable _ in
+            _ = terminationHandler()
+        }
         continuation.yield(0.0)
         return stream
     }
 
-    private func resetAndPrepareNextSession() async {
-        continuation = nil
-        streamStorage = nil
-        isActive = false
-        _ = await startSession()
+    private func detachCurrentSession() -> Session? {
+        defer { session = nil }
+        return session
     }
 }

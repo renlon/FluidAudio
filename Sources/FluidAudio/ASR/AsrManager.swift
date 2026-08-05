@@ -73,10 +73,6 @@ public actor AsrManager {
             ])
         }
 
-        let emitter = progressEmitter
-        Task {
-            await emitter.ensureSession()
-        }
     }
 
     /// Returns the current transcription progress stream for offline long audio (>240,000 samples / ~15s).
@@ -85,6 +81,11 @@ public actor AsrManager {
         get async {
             await progressEmitter.currentStream()
         }
+    }
+
+    /// Ends the current progress session before its owning transaction releases isolation.
+    public func cancelTranscriptionProgressSession() async {
+        await progressEmitter.cancelSession()
     }
 
     public var isAvailable: Bool {
